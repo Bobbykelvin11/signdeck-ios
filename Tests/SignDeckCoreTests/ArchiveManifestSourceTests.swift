@@ -136,7 +136,8 @@ final class SourceTests: XCTestCase {
         XCTAssertEqual(src.name, "Example Source")
         XCTAssertEqual(src.identifier, "com.example.source")
         XCTAssertEqual(src.iconURL?.absoluteString, "https://example.com/icon.png")
-        XCTAssertEqual(src.apps.count, 3, "the broken app is skipped, not fatal")
+        XCTAssertEqual(src.apps.count, 4, "an app with no name falls back to its bundle ID instead of being dropped")
+        XCTAssertEqual(src.apps[2].name, "broken.no.name")
         XCTAssertEqual(src.id, "https://example.com/apps.json")
 
         let top = src.apps[0]
@@ -152,7 +153,7 @@ final class SourceTests: XCTestCase {
         XCTAssertEqual(v.resolvedSize, 99)
         XCTAssertEqual(v.versions.count, 2)
 
-        XCTAssertEqual(src.apps[2].resolvedVersion, "2.0")
+        XCTAssertEqual(src.apps[3].resolvedVersion, "2.0")
         XCTAssertTrue(v.matches("dev two"))
         XCTAssertFalse(v.matches("zzz"))
     }
@@ -174,5 +175,87 @@ final class SourceTests: XCTestCase {
         XCTAssertLessThanOrEqual(DefaultSources.urls.count, 10)
         for u in DefaultSources.urls { XCTAssertNotNil(SourceURLNormalizer.normalize(u)); XCTAssertTrue(u.hasPrefix("https://")) }
         XCTAssertEqual(Set(DefaultSources.urls).count, DefaultSources.urls.count)
+    }
+}
+
+final class PickKindTests: XCTestCase {
+    func testAcceptsRightExtensions() {
+        XCTAssertNil(PickKind.ipa.validationError(forFileName: "My App.IPA"))
+        XCTAssertNil(PickKind.p12.validationError(forFileName: "cert.p12"))
+        XCTAssertNil(PickKind.p12.validationError(forFileName: "cert.pfx"))
+        XCTAssertNil(PickKind.mobileprovision.validationError(forFileName: "Dev.mobileprovision"))
+        XCTAssertNil(PickKind.dylib.validationError(forFileName: "Tweak.dylib"))
+        XCTAssertNil(PickKind.dylib.validationError(forFileName: "Kit.framework"))
+    }
+
+    func testWrongFileGivesClearMessage() throws {
+        let m = try XCTUnwrap(PickKind.p12.validationError(forFileName: "profile.mobileprovision"))
+        XCTAssertTrue(m.contains("profile.mobileprovision"))
+        XCTAssertTrue(m.contains(".p12"))
+        XCTAssertNotNil(PickKind.ipa.validationError(forFileName: "photo.png"))
+        XCTAssertNotNil(PickKind.mobileprovision.validationError(forFileName: "noextension"))
+    }
+}
+
+final class SourceQuirkTests: XCTestCase {
+    func parse(_ s: String) throws -> AppSource { try AppSource.parse(Data(s.utf8), sourceURL: URL(string: "https://x.example/a.json")) }
+
+    func testSizeAsIntStringDoubleOrMissing() throws {
+        let src = try parse("""
+        {"name":"S","apps":[
+         {"name":"A","bundleIdentifier":"a","size":1234,"downloadURL":"https://e.com/a.ipa"},
+         {"name":"B","bundleIdentifier":"b","size":"5678","downloadURL":"https://e.com/b.ipa"},
+         {"name":"C","bundleIdentifier":"c","size":99.0,"downloadURL":"https://e.com/c.ipa"},
+         {"name":"D","bundleIdentifier":"d","downloadURL":"https://e.com/d.ipa"},
+         {"name":"E","bundleIdentifier":"e","versions":[{"version":"1","size":"42","downloadURL":"https://e.com/e.ipa"}]}
+        ]}
+        """)
+        XCTAssertEqual(src.apps.map { $0.resolvedSize }, [1234, 5678, 99, nil, 42])
+        XCTAssertEqual(src.apps.count, 5)
+    }
+
+    func testScreenshotsAndOddFieldsAreIgnored() throws {
+        let src = try parse("""
+        {"name":"S","apps":[
+         {"name":"A","bundleIdentifier":"a","screenshotURLs":["https://e.com/1.png"],"screenshots":{"iphone":[{"imageURL":"https://e.com/2.png"}]},
+          "version":1.5,"iconURL":"","downloadURL":"https://e.com/a.ipa","permissions":{"x":1},"beta":true},
+         {"name":"B","bundleIdentifier":"b","screenshots":[{"imageURL":"https://e.com/3.png","width":1}],"versions":[{"version":"2","downloadURL":"https://e.com/b.ipa","date":null}]},
+         {"bundleIdentifier":"only.bundle","downloadURL":"https://e.com/c.ipa"}
+        ]}
+        """)
+        XCTAssertEqual(src.apps.count, 3)
+        XCTAssertEqual(src.apps[0].resolvedVersion, "1.5")
+        XCTAssertNil(src.apps[0].iconURL)
+        XCTAssertEqual(src.apps[1].resolvedDownloadURL?.absoluteString, "https://e.com/b.ipa")
+        XCTAssertEqual(src.apps[2].name, "only.bundle")
+    }
+
+    func testVersionsWithoutTopLevelURLAndNulls() throws {
+        let src = try parse("""
+        {"name":"S","apps":[{"name":"A","bundleIdentifier":"a","developerName":null,"versions":[
+          {"version":"3","downloadURL":null},{"version":"2","downloadURL":"https://e.com/2.ipa"}]}]}
+        """)
+        XCTAssertEqual(src.apps[0].resolvedDownloadURL?.absoluteString, "https://e.com/2.ipa")
+    }
+
+    func testSafetyHidesModdedAndClosedAppCopies() throws {
+        let src = try parse("""
+        {"name":"S","apps":[
+         {"name":"Delta","bundleIdentifier":"com.rileytestut.Delta","downloadURL":"https://e.com/d.ipa"},
+         {"name":"Spotify++","bundleIdentifier":"com.x.spotifypp","downloadURL":"https://e.com/s.ipa"},
+         {"name":"My Player","bundleIdentifier":"com.spotify.client","downloadURL":"https://e.com/p.ipa"},
+         {"name":"Cool Thing","subtitle":"Cracked premium unlocked","bundleIdentifier":"cool","downloadURL":"https://e.com/c.ipa"},
+         {"name":"appdb","bundleIdentifier":"ac.appdb","downloadURL":"https://e.com/a.ipa"},
+         {"name":"Aidoku","bundleIdentifier":"app.aidoku.Aidoku","downloadURL":"https://e.com/ai.ipa"}
+        ]}
+        """)
+        XCTAssertEqual(src.apps.map { $0.name }, ["Delta", "Aidoku"])
+        XCTAssertEqual(src.hiddenCount, 4)
+    }
+
+    func testStarterSourcesAreCleanHTTPSAndBounded() {
+        XCTAssertTrue((6...10).contains(DefaultSources.entries.count))
+        let all = DefaultSources.urls.joined(separator: " ").lowercased()
+        for bad in ["apptesters", "cypwn", "wuxu", "quantumsource++", "uyou"] { XCTAssertFalse(all.contains(bad)) }
     }
 }

@@ -9,10 +9,12 @@ public struct AppSource: Codable, Equatable, Identifiable {
     public var website: URL?
     public var apps: [SourceApp]
     public var sourceURL: URL?
+    /// Apps hidden by SourceSafety (modded or cracked-style apps).
+    public var hiddenCount: Int = 0
 
     public var id: String { sourceURL?.absoluteString ?? identifier ?? name }
 
-    enum CodingKeys: String, CodingKey { case name, identifier, subtitle, iconURL, website, apps, sourceURL }
+    enum CodingKeys: String, CodingKey { case name, identifier, subtitle, iconURL, website, apps, sourceURL, hiddenCount }
 
     public init(name: String, identifier: String? = nil, subtitle: String? = nil, iconURL: URL? = nil,
                 website: URL? = nil, apps: [SourceApp] = [], sourceURL: URL? = nil) {
@@ -31,6 +33,7 @@ public struct AppSource: Codable, Equatable, Identifiable {
         iconURL = LenientURL.decode(c, .iconURL)
         website = LenientURL.decode(c, .website)
         sourceURL = LenientURL.decode(c, .sourceURL)
+        hiddenCount = (try? c.decode(Int.self, forKey: .hiddenCount)) ?? 0
         // Skip apps that fail to decode instead of failing the whole source.
         var list: [SourceApp] = []
         if var arr = try? c.nestedUnkeyedContainer(forKey: .apps) {
@@ -45,6 +48,8 @@ public struct AppSource: Codable, Equatable, Identifiable {
     public static func parse(_ data: Data, sourceURL: URL? = nil) throws -> AppSource {
         var s = try JSONDecoder().decode(AppSource.self, from: data)
         if let u = sourceURL { s.sourceURL = u }
+        s.hiddenCount = s.apps.filter(SourceSafety.isBlocked).count
+        s.apps = s.apps.filter { !SourceSafety.isBlocked($0) }
         return s
     }
 
@@ -87,8 +92,13 @@ public struct SourceApp: Codable, Equatable, Identifiable, Hashable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        name = try c.decode(String.self, forKey: .name)
-        bundleIdentifier = (try? c.decode(String.self, forKey: .bundleIdentifier)) ?? name
+        let rawName = try? c.decode(String.self, forKey: .name)
+        let rawBundle = try? c.decode(String.self, forKey: .bundleIdentifier)
+        guard let n = rawName ?? rawBundle, !n.isEmpty else {
+            throw DecodingError.dataCorrupted(.init(codingPath: c.codingPath, debugDescription: "App has no name"))
+        }
+        name = n
+        bundleIdentifier = rawBundle ?? n
         developerName = try? c.decode(String.self, forKey: .developerName)
         subtitle = try? c.decode(String.self, forKey: .subtitle)
         localizedDescription = try? c.decode(String.self, forKey: .localizedDescription)
@@ -96,7 +106,7 @@ public struct SourceApp: Codable, Equatable, Identifiable, Hashable {
         downloadURL = LenientURL.decode(c, .downloadURL)
         version = LenientString.decode(c, .version)
         versionDate = try? c.decode(String.self, forKey: .versionDate)
-        size = try? c.decode(Int.self, forKey: .size)
+        size = LenientInt.decode(c, .size)
         var vs: [SourceAppVersion] = []
         if var arr = try? c.nestedUnkeyedContainer(forKey: .versions) {
             while !arr.isAtEnd {
@@ -104,7 +114,7 @@ public struct SourceApp: Codable, Equatable, Identifiable, Hashable {
                 else { _ = try? arr.decode(AppSource.Discard.self) }
             }
         }
-        versions = vs
+        versions = Array(vs.prefix(5))
     }
 
     public func matches(_ query: String) -> Bool {
@@ -134,7 +144,7 @@ public struct SourceAppVersion: Codable, Equatable, Hashable {
         date = try? c.decode(String.self, forKey: .date)
         localizedDescription = try? c.decode(String.self, forKey: .localizedDescription)
         downloadURL = LenientURL.decode(c, .downloadURL)
-        size = try? c.decode(Int.self, forKey: .size)
+        size = LenientInt.decode(c, .size)
         minOSVersion = try? c.decode(String.self, forKey: .minOSVersion)
     }
 }
@@ -145,6 +155,18 @@ enum LenientURL {
         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return nil }
         return URL(string: t) ?? URL(string: t.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed) ?? "")
+    }
+}
+
+enum LenientInt {
+    static func decode<K: CodingKey>(_ c: KeyedDecodingContainer<K>, _ key: K) -> Int? {
+        if let i = try? c.decode(Int.self, forKey: key) { return i }
+        if let d = try? c.decode(Double.self, forKey: key), d.isFinite, abs(d) < 1e15 { return Int(d) }
+        if let s = try? c.decode(String.self, forKey: key) {
+            let t = s.trimmingCharacters(in: .whitespaces)
+            return Int(t) ?? Double(t).flatMap { $0.isFinite && abs($0) < 1e15 ? Int($0) : nil }
+        }
+        return nil
     }
 }
 
@@ -174,17 +196,21 @@ public enum SourceURLNormalizer {
     }
 }
 
-/// Starter sources: official / open-source developer repos only (verified Dec 11, 2026:
-/// HTTP 200 and valid AltStore JSON). The user can delete any of them.
+/// Starter sources, all checked on Dec 11 2026: HTTP 200 and valid AltStore JSON, with the apps
+/// inside inspected. Official developer repos and open-source / indie collections only; anything that
+/// distributes cracked, pirated or modded closed-source apps is left out. The user can delete any of them.
 public enum DefaultSources {
-    public static let urls: [String] = [
-        "https://apps.altstore.io",                                                // AltStore, Delta, Clip (Riley Testut)
-        "https://apps.sidestore.io",                                               // SideStore official
-        "https://raw.githubusercontent.com/khcrysalis/Feather/main/app-repo.json", // Feather (open source)
-        "https://alt.getutm.app",                                                  // UTM virtual machines
-        "https://provenance-emu.com/apps.json",                                    // Provenance emulator
-        "https://altstore.oatmealdome.me",                                         // DolphiniOS
-        "https://ish.app/altstore.json",                                           // iSH Linux shell
-        "https://alt.crystall1ne.dev",                                             // Amethyst / PojavLauncher (Java Minecraft launcher)
+    public struct Entry { public let url: String; public let note: String }
+    public static let entries: [Entry] = [
+        Entry(url: "https://raw.githubusercontent.com/bebound/AltGallery/refs/heads/master/all-apps.json", note: "AltGallery: ~120 open-source apps built from GitHub releases"),
+        Entry(url: "https://quarksources.github.io/dist/quantumsource.min.json", note: "Quantum Source: emulators and open-source tools"),
+        Entry(url: "https://community-apps.sidestore.io/sidecommunity.json", note: "SideStore Team Picks: community open-source apps"),
+        Entry(url: "https://apps.altstore.io", note: "AltStore: AltStore, Delta, Clip (Riley Testut)"),
+        Entry(url: "https://apps.sidestore.io", note: "SideStore official"),
+        Entry(url: "https://raw.githubusercontent.com/khcrysalis/Feather/main/app-repo.json", note: "Feather (open source)"),
+        Entry(url: "https://alt.getutm.app", note: "UTM virtual machines"),
+        Entry(url: "https://provenance-emu.com/apps.json", note: "Provenance emulator"),
+        Entry(url: "https://alt.stux.me/repo.json", note: "stux: indie games"),
     ]
+    public static var urls: [String] { entries.map { $0.url } }
 }
