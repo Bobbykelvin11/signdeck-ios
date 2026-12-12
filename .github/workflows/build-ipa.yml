@@ -1,0 +1,113 @@
+name: build-ipa
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+concurrency:
+  group: build-ipa
+  cancel-in-progress: true
+
+jobs:
+  ipa:
+    name: Build unsigned iOS IPA
+    runs-on: macos-15
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select the newest stable Xcode
+        run: |
+          X=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | grep -vi beta | sort -V | tail -1 || true)
+          if [ -z "$X" ]; then X=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | grep -vi beta | sort -V | tail -1 || true); fi
+          if [ -n "$X" ]; then sudo xcode-select -s "$X/Contents/Developer"; fi
+          xcodebuild -version
+          swift --version
+
+      - name: Unit tests (profiles, Info.plist editing, cloning, stripping, zip, manifest, sources)
+        run: |
+          set +e
+          swift test > swift-test.log 2>&1
+          rc=$?
+          grep -E "error:|failed|Executed" swift-test.log | sort -u | head -120
+          tail -30 swift-test.log
+          exit $rc
+
+      - name: Generate AppIcon
+        run: |
+          python3 -m venv "$RUNNER_TEMP/icon-venv"
+          "$RUNNER_TEMP/icon-venv/bin/pip" install --quiet pillow
+          "$RUNNER_TEMP/icon-venv/bin/python" scripts/generate_icon.py
+
+      - name: Install XcodeGen
+        run: brew install xcodegen || brew upgrade xcodegen
+
+      - name: Generate project
+        run: xcodegen generate
+
+      - name: Resolve packages (OpenSSL)
+        run: xcodebuild -resolvePackageDependencies -project SignDeck.xcodeproj -scheme SignDeck > resolve.log 2>&1 || { tail -40 resolve.log; exit 1; }
+
+      - name: Archive iOS (unsigned)
+        run: |
+          xcodebuild archive -project SignDeck.xcodeproj -scheme SignDeck \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/SignDeck.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            > archive-ios.log 2>&1 || { echo "::group::errors"; grep -E "error:" archive-ios.log | sort -u | head -150; echo "::endgroup::"; tail -60 archive-ios.log; exit 1; }
+          grep -E "error:|warning:" archive-ios.log | grep -v "deprecated" | grep -E "SignDeck/|Shared/Core" | sort -u | head -60 || true
+          tail -5 archive-ios.log
+
+      - name: Verify bundle
+        run: |
+          set -e
+          APP=$(find "$RUNNER_TEMP/SignDeck.xcarchive/Products/Applications" -maxdepth 1 -name "*.app" | head -1)
+          echo "APP=$APP" >> "$GITHUB_ENV"
+          plutil -lint "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist" | grep -qx com.bobbymedia.signdeck
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist" | grep -qx 1.0.0
+          test ! -d "$APP/PlugIns" || { echo "Unexpected extensions"; ls "$APP/PlugIns"; exit 1; }
+          ls -la "$APP" "$APP/Frameworks" || true
+          test -f "$APP/Frameworks/OpenSSL.framework/OpenSSL" || { echo "OpenSSL.framework not embedded"; exit 1; }
+          otool -L "$APP/SignDeck" | grep -i openssl
+          nm "$APP/SignDeck" | grep -E "sd_sign_bundle|sd_p12_extract|sd_zip_dir|ZBundle.*SignFolder" | head -8
+          lipo -info "$APP/SignDeck"
+
+      - name: Native signing smoke test (zsign + OpenSSL, signs a copy of the built app)
+        run: |
+          OSSL=$(brew --prefix openssl@3 2>/dev/null || true)
+          if [ ! -d "$OSSL/include/openssl" ]; then brew install openssl@3; OSSL=$(brew --prefix openssl@3); fi
+          export PATH="$OSSL/bin:$PATH"
+          bash scripts/native-smoke/run.sh "$APP" "$OSSL/include" "$OSSL/lib" 2>&1 | tee native-smoke.log
+          grep -q "NATIVE SMOKE TEST PASSED" native-smoke.log
+
+      - name: Package IPA
+        run: |
+          set -e
+          mkdir -p ipa/Payload
+          cp -R "$APP" ipa/Payload/
+          cd ipa
+          zip -qry ../SignDeck.ipa Payload
+          cd ..
+          ls -lh SignDeck.ipa
+          unzip -l SignDeck.ipa | head -40
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: SignDeck-ipa
+          path: SignDeck.ipa
+          if-no-files-found: error
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipa-build-logs
+          path: "*.log"
+          if-no-files-found: ignore
