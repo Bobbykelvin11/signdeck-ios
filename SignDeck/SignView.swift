@@ -7,7 +7,6 @@ struct SignView: View {
 
     @EnvironmentObject var certs: CertificateStore
     @EnvironmentObject var library: LibraryStore
-    @AppStorage("install.relayTemplate") private var relayTemplate = ""
 
     @State private var plan = ModificationPlan()
     @State private var displayName = ""
@@ -24,7 +23,6 @@ struct SignView: View {
     @State private var status = ""
     @State private var errorText: String?
     @State private var result: SignOutcome?
-    @State private var showInstallHelp = false
 
     var body: some View {
         Form {
@@ -124,13 +122,6 @@ struct SignView: View {
             }
         }
         .sheet(item: $sheet) { which in sheetContent(which) }
-        .confirmationDialog("Install on this iPhone", isPresented: $showInstallHelp, titleVisibility: .visible) {
-            Button("Share / Open in…") { sheet = .share }
-            Button("Try direct install") { if let r = result { install(r.item, forceLocal: true) } }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("iOS only installs from an HTTPS manifest. Add an HTTPS relay link in Settings → Install to use one-tap install. Until then, share the signed IPA to Files, Sideloadly, AltStore or SideStore.")
-        }
         .alert("Something went wrong", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(errorText ?? "") }
@@ -159,7 +150,7 @@ struct SignView: View {
         Section {
             Label("Signed \(r.item.name)", systemImage: "checkmark.seal.fill").foregroundStyle(.green)
             Text("\(r.item.fileName) · \(Storage.sizeString(r.item.sizeBytes))").font(.caption).foregroundStyle(.secondary)
-            Button { install(r.item, forceLocal: false) } label: { Label("Install on Device", systemImage: "arrow.down.app") }
+            Button { sheet = .install(r.item) } label: { Label("Install on Device", systemImage: "arrow.down.app") }
             Button { sheet = .share } label: { Label("Share Signed IPA", systemImage: "square.and.arrow.up") }
             Button { sheet = .export } label: { Label("Save to Files", systemImage: "folder") }
             Button { sheet = .log } label: { Label("View signing log", systemImage: "doc.text.magnifyingglass") }
@@ -185,6 +176,8 @@ struct SignView: View {
             if let r = result { ShareSheet(items: [r.item.url]) }
         case .export:
             if let r = result { ExportPicker(url: r.item.url) { sheet = nil }.ignoresSafeArea() }
+        case .install(let i):
+            InstallSheet(item: i)
         case .log:
             NavigationStack { ScrollView { Text(result?.log ?? "").font(.caption2.monospaced()).padding() }.navigationTitle("zsign log") }
         }
@@ -229,25 +222,10 @@ struct SignView: View {
             signing = false
         }
     }
-
-    private func install(_ s: SignedItem, forceLocal: Bool) {
-        do {
-            let local = try InstallServer.shared.serve(item: s)
-            var manifest: URL? = InstallManifest.relayManifestURL(template: relayTemplate, localManifest: local)
-            if manifest == nil && forceLocal { manifest = local }
-            guard let m = manifest, let itms = InstallManifest.installURL(manifestURL: m) else {
-                showInstallHelp = true
-                return
-            }
-            UIApplication.shared.open(itms) { ok in if !ok { showInstallHelp = true } }
-        } catch {
-            errorText = error.localizedDescription
-        }
-    }
 }
 
 enum SignSheet: Identifiable {
-    case picker(PickRequest), plist, share, export, log
+    case picker(PickRequest), plist, share, export, log, install(SignedItem)
     var id: String {
         switch self {
         case .picker(let r): return "picker-\(r.id)"
@@ -255,6 +233,7 @@ enum SignSheet: Identifiable {
         case .share: return "share"
         case .export: return "export"
         case .log: return "log"
+        case .install(let i): return "install-\(i.id)"
         }
     }
 }

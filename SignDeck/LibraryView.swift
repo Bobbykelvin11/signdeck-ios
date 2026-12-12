@@ -5,6 +5,7 @@ enum LibrarySheet: Identifiable {
     case urlPrompt
     case share(SignedItem)
     case export(SignedItem)
+    case install(SignedItem)
 
     var id: String {
         switch self {
@@ -12,6 +13,7 @@ enum LibrarySheet: Identifiable {
         case .urlPrompt: return "url"
         case .share(let s): return "share-\(s.id)"
         case .export(let s): return "export-\(s.id)"
+        case .install(let s): return "install-\(s.id)"
         }
     }
 }
@@ -95,6 +97,8 @@ struct LibraryView: View {
                                     Text("\(s.certificateName) · \(s.signedAt.shortText)").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                                 }
                                 Spacer()
+                                Button("Install") { sheet = .install(s) }
+                                    .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.small)
                                 Menu {
                                     Button { sheet = .share(s) } label: { Label("Share", systemImage: "square.and.arrow.up") }
                                     Button { sheet = .export(s) } label: { Label("Save to Files", systemImage: "folder") }
@@ -196,6 +200,8 @@ struct LibraryView: View {
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { sheet = nil } } }
             }
             .presentationDetents([.medium])
+        case .install(let item):
+            InstallSheet(item: item)
         case .share(let item):
             ShareSheet(items: [item.url])
         case .export(let item):

@@ -15,8 +15,8 @@ struct SettingsView: View {
                     if !relayTemplate.isEmpty && InstallManifest.relayManifestURL(template: relayTemplate, localManifest: URL(string: "http://127.0.0.1/m.plist")!) == nil {
                         Text("Must start with https:// and contain {url}.").font(.caption).foregroundStyle(.red)
                     }
-                } header: { Text("Install on Device") } footer: {
-                    Text("iOS installs apps only from an HTTPS manifest. SignDeck serves the signed IPA and manifest from this iPhone, and your HTTPS relay must return that manifest (it receives the local manifest link as {url}). Without a relay, use Share → Files, Sideloadly, AltStore or SideStore. The certificate's profile must include this iPhone.")
+                } header: { Text("Install on Device: optional HTTPS relay") } footer: {
+                    Text("You don't need this. Install on Device works on its own: SignDeck makes a private certificate on this iPhone (trusted once through a profile) and serves the signed IPA from 127.0.0.1. Only if that fails, you can add your own HTTPS relay link here; it receives the local manifest link as {url}. The certificate's profile must include this iPhone.")
                 }
 
                 Section("Sources") {
