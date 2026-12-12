@@ -1,0 +1,72 @@
+name: SignDeck
+options:
+  bundleIdPrefix: com.bobbymedia
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+
+packages:
+  OpenSSL:
+    url: https://github.com/krzyzanowskim/OpenSSL-Package.git
+    exactVersion: 3.6.5000
+
+settings:
+  base:
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.10"
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Automatic
+    GENERATE_INFOPLIST_FILE: NO
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    SWIFT_STRICT_CONCURRENCY: minimal
+
+targets:
+  SignDeck:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: SignDeck
+        excludes:
+          - "Info.plist"
+      - path: Shared/Core
+      - path: Shared/CMiniZip
+      - path: Native
+        excludes:
+          - "**/LICENSE"
+    dependencies:
+      - package: OpenSSL
+        product: OpenSSL
+      - sdk: libz.tbd
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bobbymedia.signdeck
+        PRODUCT_NAME: SignDeck
+        INFOPLIST_FILE: SignDeck/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+        SWIFT_OBJC_BRIDGING_HEADER: SignDeck/SignDeck-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/Native/SDSign"
+          - "$(SRCROOT)/Native/zsign"
+          - "$(SRCROOT)/Native/zsign/common"
+          - "$(SRCROOT)/Shared/CMiniZip"
+          - "$(SRCROOT)/Shared/CMiniZip/include"
+        CLANG_CXX_LANGUAGE_STANDARD: "c++17"
+        CLANG_CXX_LIBRARY: "libc++"
+        GCC_PREPROCESSOR_DEFINITIONS:
+          - "$(inherited)"
+          - "ZSIGN_NO_POPEN=1"
+        GCC_WARN_INHIBIT_ALL_WARNINGS: YES
+        OTHER_LDFLAGS: ["$(inherited)", "-lz", "-lc++"]
+
+schemes:
+  SignDeck:
+    build:
+      targets:
+        SignDeck: all
