@@ -7,6 +7,7 @@ struct SignDeckApp: App {
     @StateObject private var library = LibraryStore()
     @StateObject private var sources = SourcesStore()
     @StateObject private var settings = AppSettings()
+    @StateObject private var router = AppRouter()
 
     var body: some Scene {
         WindowGroup {
@@ -15,6 +16,7 @@ struct SignDeckApp: App {
                 .environmentObject(library)
                 .environmentObject(sources)
                 .environmentObject(settings)
+                .environmentObject(router)
         }
     }
 }
@@ -26,15 +28,20 @@ final class AppSettings: ObservableObject {
 
 enum Tab: Hashable { case library, sources, certificates, settings }
 
+/// Lets any screen switch tabs (for example "Get apps from Sources" on the empty Library).
+final class AppRouter: ObservableObject {
+    @Published var tab: Tab = .library
+}
+
 struct RootView: View {
     @EnvironmentObject var library: LibraryStore
     @EnvironmentObject var certs: CertificateStore
     @EnvironmentObject var sources: SourcesStore
-    @State private var tab: Tab = .library
+    @EnvironmentObject var router: AppRouter
     @State private var openError: String?
 
     var body: some View {
-        TabView(selection: $tab) {
+        TabView(selection: $router.tab) {
             LibraryView().tabItem { Label("Library", systemImage: "square.stack.3d.up") }.tag(Tab.library)
             SourcesView().tabItem { Label("Sources", systemImage: "globe") }.tag(Tab.sources)
             CertificatesView().tabItem { Label("Certificates", systemImage: "checkmark.seal") }.tag(Tab.certificates)
@@ -50,7 +57,7 @@ struct RootView: View {
     private func handleOpen(_ url: URL) {
         let scheme = url.scheme?.lowercased() ?? ""
         if scheme == "signdeck" || scheme == "altstore" || scheme == "sidestore" {
-            tab = .sources
+            router.tab = .sources
             Task {
                 do { try await sources.add(url.absoluteString) } catch { openError = error.localizedDescription }
             }
@@ -61,13 +68,13 @@ struct RootView: View {
         do {
             let local = try Storage.copyPicked(url)
             if ext == "ipa" {
-                tab = .library
+                router.tab = .library
                 Task {
                     do { try await library.importIPA(at: local, origin: "Files") } catch { openError = error.localizedDescription }
                     try? FileManager.default.removeItem(at: local)
                 }
             } else if ext == "p12" || ext == "mobileprovision" {
-                tab = .certificates
+                router.tab = .certificates
                 CertificateInbox.shared.pending.append(local)
             }
         } catch {
@@ -80,14 +87,6 @@ struct RootView: View {
 final class CertificateInbox: ObservableObject {
     static let shared = CertificateInbox()
     @Published var pending: [URL] = []
-}
-
-extension UTType {
-    static let ipa = UTType(filenameExtension: "ipa") ?? .data
-    static let mobileProvision = UTType(filenameExtension: "mobileprovision") ?? .data
-    static let p12File = UTType(filenameExtension: "p12") ?? .pkcs12
-    static let dylib = UTType(filenameExtension: "dylib") ?? .data
-    static let framework = UTType(filenameExtension: "framework") ?? .folder
 }
 
 /// UIKit share sheet.

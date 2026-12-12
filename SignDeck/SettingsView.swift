@@ -21,7 +21,7 @@ struct SettingsView: View {
 
                 Section("Sources") {
                     Button("Restore starter sources") { sources.restoreDefaults() }
-                    Text("Starter sources are official developer repos (AltStore, SideStore, Feather, UTM, Provenance, DolphiniOS, iSH, Amethyst). Delete any you don't want.")
+                    Text("Starter sources are open-source and indie collections (AltGallery, Quantum Source, SideStore Team Picks, AltStore, SideStore, Feather, UTM, Provenance, stux). Modded or closed-app copies are hidden. Delete any you don't want.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
 

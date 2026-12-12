@@ -49,6 +49,17 @@ enum Storage {
         return dst
     }
 
+    /// Moves a file the picker already copied into our inbox to a private temp folder (copies if it can't move).
+    static func adopt(_ url: URL) throws -> URL {
+        let dst = tempFolder().appendingPathComponent(url.lastPathComponent)
+        do { try fm.moveItem(at: url, to: dst) } catch {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            try fm.copyItem(at: url, to: dst)
+        }
+        return dst
+    }
+
     static func save<T: Encodable>(_ value: T, to name: String) {
         let url = support.appendingPathComponent(name)
         if let d = try? JSONEncoder().encode(value) { try? d.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]) }
