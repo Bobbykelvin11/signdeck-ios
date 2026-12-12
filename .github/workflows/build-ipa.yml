@@ -70,7 +70,7 @@ jobs:
           echo "APP=$APP" >> "$GITHUB_ENV"
           plutil -lint "$APP/Info.plist"
           /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist" | grep -qx com.bobbymedia.signdeck
-          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist" | grep -qx 1.0.0
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist" | grep -qx 1.1.0
           test ! -d "$APP/PlugIns" || { echo "Unexpected extensions"; ls "$APP/PlugIns"; exit 1; }
           ls -la "$APP" "$APP/Frameworks" || true
           test -f "$APP/Frameworks/OpenSSL.framework/OpenSSL" || { echo "OpenSSL.framework not embedded"; exit 1; }

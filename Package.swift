@@ -7,6 +7,7 @@ import PackageDescription
 let package = Package(
     name: "SignDeckCore",
     platforms: [.macOS(.v13), .iOS(.v16)],
+    products: [.library(name: "SignDeckCore", targets: ["SignDeckCore"])],
     targets: [
         .target(
             name: "CMiniZip",
