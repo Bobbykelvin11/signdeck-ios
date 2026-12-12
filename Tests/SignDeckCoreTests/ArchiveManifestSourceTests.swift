@@ -259,3 +259,50 @@ final class SourceQuirkTests: XCTestCase {
         for bad in ["apptesters", "cypwn", "wuxu", "quantumsource++", "uyou"] { XCTAssertFalse(all.contains(bad)) }
     }
 }
+
+final class LocalInstallTests: XCTestCase {
+    func testLinksAndItmsURL() throws {
+        let l = LocalInstallLinks(httpPort: 5000, httpsPort: 5001)
+        XCTAssertEqual(l.manifestURL.absoluteString, "https://127.0.0.1:5001/manifest.plist")
+        XCTAssertEqual(l.ipaURL.absoluteString, "https://127.0.0.1:5001/app.ipa")
+        XCTAssertEqual(l.installPageURL.absoluteString, "http://127.0.0.1:5000/install")
+        XCTAssertEqual(l.trustProfileURL.absoluteString, "http://127.0.0.1:5000/trust.mobileconfig")
+        let itms = try XCTUnwrap(l.itmsURL).absoluteString
+        XCTAssertEqual(itms, "itms-services://?action=download-manifest&url=https%3A%2F%2F127.0.0.1%3A5001%2Fmanifest.plist")
+    }
+
+    func testInstallPageRedirectsToItmsServicesAndEscapes() throws {
+        let l = LocalInstallLinks(httpPort: 1, httpsPort: 2)
+        let html = try XCTUnwrap(l.installPageHTML(appName: "A<b>\"&"))
+        XCTAssertTrue(html.contains("window.location=\"itms-services://?action=download-manifest&url="))
+        XCTAssertTrue(html.contains("href=\"itms-services://?action=download-manifest&amp;url="))
+        XCTAssertFalse(html.contains("A<b>"))
+        XCTAssertTrue(html.contains("A&lt;b&gt;&quot;&amp;"))
+    }
+
+    func testTrustProfileIsAValidRootPayload() throws {
+        let der = Data((0..<300).map { UInt8($0 % 251) })
+        let data = try LocalTrustProfile.mobileconfig(caDER: der, caName: "SignDeck Local CA ABC123")
+        let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any])
+        XCTAssertEqual(plist["PayloadType"] as? String, "Configuration")
+        let content = try XCTUnwrap(plist["PayloadContent"] as? [[String: Any]])
+        XCTAssertEqual(content.count, 1)
+        XCTAssertEqual(content[0]["PayloadType"] as? String, "com.apple.security.root")
+        XCTAssertEqual(content[0]["PayloadContent"] as? Data, der)
+        let u1 = try XCTUnwrap(plist["PayloadUUID"] as? String)
+        let again = try LocalTrustProfile.mobileconfig(caDER: der, caName: "x")
+        let p2 = try XCTUnwrap(PropertyListSerialization.propertyList(from: again, options: [], format: nil) as? [String: Any])
+        XCTAssertEqual(p2["PayloadUUID"] as? String, u1, "same CA gives the same profile UUID")
+        XCTAssertNotNil(UUID(uuidString: u1))
+        XCTAssertNotEqual(u1, content[0]["PayloadUUID"] as? String)
+    }
+
+    func testManifestPointsAtHTTPSLoopback() throws {
+        let l = LocalInstallLinks(httpPort: 1, httpsPort: 2)
+        let data = try InstallManifest.xml(ipaURL: l.ipaURL, bundleID: "com.x.y", version: "1.2", title: "X", displayImageURL: l.iconURL, fullSizeImageURL: l.iconURL)
+        let s = String(decoding: data, as: UTF8.self)
+        XCTAssertTrue(s.contains("https://127.0.0.1:2/app.ipa"))
+        XCTAssertTrue(s.contains("software-package"))
+    }
+}
+
