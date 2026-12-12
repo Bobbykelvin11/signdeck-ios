@@ -1,6 +1,5 @@
 import SwiftUI
 import PhotosUI
-import UniformTypeIdentifiers
 
 struct SignView: View {
     let item: LibraryItem
@@ -19,17 +18,13 @@ struct SignView: View {
     @State private var cloneIndex = 2
     @State private var photo: PhotosPickerItem?
     @State private var icon: UIImage?
-    @State private var showInjectImporter = false
-    @State private var showPlistEditor = false
+    @State private var sheet: SignSheet?
 
     @State private var signing = false
     @State private var status = ""
     @State private var errorText: String?
     @State private var result: SignOutcome?
-    @State private var showShare = false
-    @State private var showExporter = false
     @State private var showInstallHelp = false
-    @State private var showLog = false
 
     var body: some View {
         Form {
@@ -86,7 +81,7 @@ struct SignView: View {
                     Label(inj.fileName, systemImage: inj.isFramework ? "shippingbox" : "puzzlepiece")
                 }
                 .onDelete { plan.injections.remove(atOffsets: $0) }
-                Button { showInjectImporter = true } label: { Label("Add .dylib or .framework", systemImage: "plus") }
+                Button { sheet = .picker(PickRequest(kind: .dylib)) } label: { Label("Add .dylib or .framework", systemImage: "plus") }
                 if !plan.injections.isEmpty {
                     Toggle("Weak link (LC_LOAD_WEAK_DYLIB)", isOn: $plan.weakInject)
                     Toggle("Also inject into extensions", isOn: $plan.injectIntoExtensions)
@@ -96,7 +91,7 @@ struct SignView: View {
             }
 
             Section {
-                Button { showPlistEditor = true } label: {
+                Button { sheet = .plist } label: {
                     HStack {
                         Label("Info.plist editor", systemImage: "list.bullet.rectangle")
                         Spacer()
@@ -128,26 +123,15 @@ struct SignView: View {
                 if let data = try? await newItem.loadTransferable(type: Data.self), let img = UIImage(data: data) { icon = img }
             }
         }
-        .fileImporter(isPresented: $showInjectImporter, allowedContentTypes: [.dylib, .framework, .folder, .zip, .data], allowsMultipleSelection: true) { res in
-            guard case .success(let urls) = res else { return }
-            for u in urls {
-                do { plan.injections.append(try InjectionLibrary.store(u)) } catch { errorText = error.localizedDescription }
-            }
-        }
-        .sheet(isPresented: $showPlistEditor) {
-            NavigationStack { PlistEditorView(appURL: summary.appURL, edits: $plan.plistEdits, removals: $plan.plistRemovals) }
-        }
-        .sheet(isPresented: $showShare) { if let r = result { ShareSheet(items: [r.item.url]) } }
-        .sheet(isPresented: $showLog) { NavigationStack { ScrollView { Text(result?.log ?? "").font(.caption2.monospaced()).padding() }.navigationTitle("zsign log") } }
-        .fileExporter(isPresented: $showExporter, document: result.map { IPADocument(url: $0.item.url) }, contentType: .ipa, defaultFilename: result?.item.fileName ?? "Signed.ipa") { _ in }
-        .alert("Install on this iPhone", isPresented: $showInstallHelp) {
-            Button("Share / Open in…") { showShare = true }
+        .sheet(item: $sheet) { which in sheetContent(which) }
+        .confirmationDialog("Install on this iPhone", isPresented: $showInstallHelp, titleVisibility: .visible) {
+            Button("Share / Open in…") { sheet = .share }
             Button("Try direct install") { if let r = result { install(r.item, forceLocal: true) } }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("iOS only installs from an HTTPS manifest. Add an HTTPS relay link in Settings → Install to use one-tap install. Until then, share the signed IPA to Files, Sideloadly, AltStore or SideStore.")
         }
-        .alert("Signing failed", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
+        .alert("Something went wrong", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(errorText ?? "") }
     }
@@ -176,11 +160,33 @@ struct SignView: View {
             Label("Signed \(r.item.name)", systemImage: "checkmark.seal.fill").foregroundStyle(.green)
             Text("\(r.item.fileName) · \(Storage.sizeString(r.item.sizeBytes))").font(.caption).foregroundStyle(.secondary)
             Button { install(r.item, forceLocal: false) } label: { Label("Install on Device", systemImage: "arrow.down.app") }
-            Button { showShare = true } label: { Label("Share Signed IPA", systemImage: "square.and.arrow.up") }
-            Button { showExporter = true } label: { Label("Save to Files", systemImage: "folder") }
-            Button { showLog = true } label: { Label("View signing log", systemImage: "doc.text.magnifyingglass") }
+            Button { sheet = .share } label: { Label("Share Signed IPA", systemImage: "square.and.arrow.up") }
+            Button { sheet = .export } label: { Label("Save to Files", systemImage: "folder") }
+            Button { sheet = .log } label: { Label("View signing log", systemImage: "doc.text.magnifyingglass") }
         } header: { Text("Done") } footer: {
             Text("Signed IPAs are also kept in Files → On My iPhone → SignDeck → Signed.")
+        }
+    }
+
+    @ViewBuilder private func sheetContent(_ which: SignSheet) -> some View {
+        switch which {
+        case .picker:
+            DocumentPicker(allowsMultiple: true) { urls in
+                sheet = nil
+                for u in urls {
+                    do { plan.injections.append(try InjectionLibrary.store(try PickedFile.accept(u, as: .dylib))) }
+                    catch { errorText = error.localizedDescription }
+                }
+            } onCancel: { sheet = nil }
+            .ignoresSafeArea()
+        case .plist:
+            NavigationStack { PlistEditorView(appURL: summary.appURL, edits: $plan.plistEdits, removals: $plan.plistRemovals) }
+        case .share:
+            if let r = result { ShareSheet(items: [r.item.url]) }
+        case .export:
+            if let r = result { ExportPicker(url: r.item.url) { sheet = nil }.ignoresSafeArea() }
+        case .log:
+            NavigationStack { ScrollView { Text(result?.log ?? "").font(.caption2.monospaced()).padding() }.navigationTitle("zsign log") }
         }
     }
 
@@ -240,21 +246,23 @@ struct SignView: View {
     }
 }
 
-/// Exports an existing file with .fileExporter.
-struct IPADocument: FileDocument {
-    static var readableContentTypes: [UTType] { [.ipa] }
-    let url: URL
-    init(url: URL) { self.url = url }
-    init(configuration: ReadConfiguration) throws { throw CocoaError(.fileReadUnsupportedScheme) }
-    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        try FileWrapper(url: url, options: .immediate)
+enum SignSheet: Identifiable {
+    case picker(PickRequest), plist, share, export, log
+    var id: String {
+        switch self {
+        case .picker(let r): return "picker-\(r.id)"
+        case .plist: return "plist"
+        case .share: return "share"
+        case .export: return "export"
+        case .log: return "log"
+        }
     }
 }
 
 /// Keeps the user's own .dylib / .framework files inside the app container.
 enum InjectionLibrary {
     static func store(_ picked: URL) throws -> ModificationPlan.Injection {
-        let local = try Storage.copyPicked(picked)
+        let local = picked
         let fm = FileManager.default
         var candidate = local
         if local.pathExtension.lowercased() == "zip" {

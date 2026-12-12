@@ -1,5 +1,4 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct CertificatesView: View {
     @EnvironmentObject var certs: CertificateStore
@@ -54,27 +53,27 @@ struct CertificateImportView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var inbox = CertificateInbox.shared
 
-    enum Picking { case p12, profile }
-    @State private var picking: Picking = .p12
-    @State private var showPicker = false
+    @State private var pick: PickRequest?
     @State private var p12: URL?
     @State private var profile: URL?
     @State private var profilePreview: ProvisioningProfile?
     @State private var password = ""
     @State private var working = false
     @State private var errorText: String?
+    @State private var done: CertificateRecord?
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Files") {
-                    Button { picking = .p12; showPicker = true } label: {
+                Section {
+                    Button { pick = PickRequest(kind: .p12) } label: {
                         HStack { Label("Certificate (.p12)", systemImage: "key"); Spacer(); Text(p12?.lastPathComponent ?? "Choose").foregroundStyle(.secondary).lineLimit(1) }
                     }
-                    Button { picking = .profile; showPicker = true } label: {
+                    Button { pick = PickRequest(kind: .mobileprovision) } label: {
                         HStack { Label("Profile (.mobileprovision)", systemImage: "doc.badge.gearshape"); Spacer(); Text(profile?.lastPathComponent ?? "Choose").foregroundStyle(.secondary).lineLimit(1) }
                     }
-                }
+                } header: { Text("Files") } footer: { Text("Every file in Files is selectable. SignDeck checks the type after you pick.") }
+
                 Section {
                     SecureField("Password (leave empty if none)", text: $password).textContentType(.password)
                 } header: { Text("p12 password") } footer: { Text("Saved in the iOS Keychain on this iPhone only.") }
@@ -89,49 +88,67 @@ struct CertificateImportView: View {
                         LabeledContent("Devices", value: p.provisionsAllDevices ? "All" : "\(p.provisionedDevices.count)")
                     }
                 }
-                Section {
-                    Button {
-                        importNow()
-                    } label: {
-                        HStack { Spacer(); if working { ProgressView() } else { Text("Import").font(.headline) }; Spacer() }
+                if let d = done {
+                    Section {
+                        Label("Imported \(d.commonName)", systemImage: "checkmark.seal.fill").foregroundStyle(.green)
+                        Text("\(d.profileKind) · Team \(d.teamID) · \(d.statusText)").font(.caption).foregroundStyle(.secondary)
                     }
-                    .disabled(p12 == nil || profile == nil || working)
+                }
+                Section {
+                    Button { importNow() } label: {
+                        HStack { Spacer(); if working { ProgressView() } else { Text(done == nil ? "Import" : "Done").font(.headline) }; Spacer() }
+                    }
+                    .disabled((done == nil && (p12 == nil || profile == nil)) || working)
                 }
             }
             .navigationTitle("Import Certificate")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
-            .fileImporter(isPresented: $showPicker, allowedContentTypes: picking == .p12 ? [.p12File, .pkcs12, .data] : [.mobileProvision, .data]) { res in
-                guard case .success(let url) = res else { return }
-                do { assign(try Storage.copyPicked(url)) } catch { errorText = error.localizedDescription }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
+            .sheet(item: $pick) { req in
+                DocumentPicker(allowsMultiple: false) { urls in
+                    pick = nil
+                    if let u = urls.first { assign(u, as: req.kind) }
+                } onCancel: { pick = nil }
+                .ignoresSafeArea()
             }
-            .alert("Import failed", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
+            .alert("Couldn't import", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
                 Button("OK", role: .cancel) {}
             } message: { Text(errorText ?? "") }
             .onAppear {
-                inbox.pending.forEach(assign)
+                for url in inbox.pending {
+                    let ext = url.pathExtension.lowercased()
+                    assign(url, as: ext == "mobileprovision" ? .mobileprovision : .p12, alreadyPrivate: true)
+                }
                 inbox.pending.removeAll()
             }
         }
     }
 
-    private func assign(_ url: URL) {
-        if url.pathExtension.lowercased() == "mobileprovision" || (picking == .profile && url.pathExtension.lowercased() != "p12") {
-            profile = url
-            profilePreview = (try? Data(contentsOf: url)).flatMap { try? ProvisioningProfile(data: $0) }
-            if profilePreview == nil { errorText = "That file isn't a valid provisioning profile."; profile = nil }
-        } else {
-            p12 = url
+    private func assign(_ picked: URL, as kind: PickKind, alreadyPrivate: Bool = false) {
+        do {
+            let local = alreadyPrivate ? picked : try PickedFile.accept(picked, as: kind)
+            let data = try Data(contentsOf: local)
+            if kind == .mobileprovision {
+                profilePreview = try ProvisioningProfile(data: data)
+                profile = local
+            } else {
+                // PKCS#12 files start with an ASN.1 SEQUENCE (0x30).
+                guard data.first == 0x30 else { throw PickedFile.Rejected(message: "\"\(local.lastPathComponent)\" isn't a valid .p12 certificate file.") }
+                p12 = local
+            }
+            done = nil
+        } catch {
+            errorText = error.localizedDescription
         }
     }
 
     private func importNow() {
+        if done != nil { dismiss(); return }
         guard let p12 = p12, let profile = profile else { return }
         working = true
         Task {
             do {
-                _ = try await certs.importCertificate(p12: p12, profile: profile, password: password)
-                dismiss()
+                done = try await certs.importCertificate(p12: p12, profile: profile, password: password)
             } catch {
                 errorText = error.localizedDescription
             }

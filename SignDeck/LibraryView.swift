@@ -1,17 +1,41 @@
 import SwiftUI
-import UniformTypeIdentifiers
+
+enum LibrarySheet: Identifiable {
+    case picker(PickRequest)
+    case urlPrompt
+    case share(SignedItem)
+    case export(SignedItem)
+
+    var id: String {
+        switch self {
+        case .picker(let r): return "picker-\(r.id)"
+        case .urlPrompt: return "url"
+        case .share(let s): return "share-\(s.id)"
+        case .export(let s): return "export-\(s.id)"
+        }
+    }
+}
+
+/// Pushes the Modify & Sign screen for a library app.
+struct SignRoute: Hashable { let item: LibraryItem }
 
 struct LibraryView: View {
     @EnvironmentObject var library: LibraryStore
-    @State private var showImporter = false
-    @State private var showURLPrompt = false
+    @EnvironmentObject var certs: CertificateStore
+    @EnvironmentObject var router: AppRouter
+    @State private var path = NavigationPath()
+    @State private var sheet: LibrarySheet?
     @State private var urlText = ""
     @State private var importing = false
-    @State private var shareItem: SignedItem?
+    @State private var alertText: String?
+    /// After the picker returns, open the sign screen for the imported app.
+    @State private var signAfterImport = false
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             List {
+                signSection
+
                 if !library.downloads.isEmpty {
                     Section("Downloading") {
                         ForEach(Array(library.downloads.values).sorted { $0.name < $1.name }) { d in
@@ -23,30 +47,42 @@ struct LibraryView: View {
                         }
                     }
                 }
+
                 Section {
                     if library.items.isEmpty {
                         VStack(spacing: 10) {
                             Image(systemName: "shippingbox").font(.largeTitle).foregroundStyle(.secondary)
                             Text("No apps yet").font(.headline)
-                            Text("Import an .ipa from Files, paste a direct link, or download one from the Sources tab.")
+                            Text("Pick an .ipa from Files, paste a direct link, or get one from the Sources tab. Each app you add gets its own Sign button.")
                                 .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                            Button { router.tab = .sources } label: { Label("Get apps from Sources", systemImage: "globe") }
+                                .buttonStyle(.bordered)
                         }
-                        .frame(maxWidth: .infinity).padding(.vertical, 24)
+                        .frame(maxWidth: .infinity).padding(.vertical, 18)
                     }
                     ForEach(library.items) { item in
-                        NavigationLink(value: item) {
-                            HStack(spacing: 12) {
-                                AppIconView(url: item.appURL.flatMap { app in (try? InfoPlist(contentsOf: app.appendingPathComponent("Info.plist"))).flatMap { IPAInspector.bestIcon(appURL: app, info: $0) } })
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.name).font(.headline)
-                                    Text(item.bundleID).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                    Text("v\(item.version) (\(item.build)) · \(Storage.sizeString(item.sizeBytes))").font(.caption2).foregroundStyle(.secondary)
+                        HStack(spacing: 12) {
+                            NavigationLink(value: item) {
+                                HStack(spacing: 12) {
+                                    AppIconView(url: icon(for: item))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.name).font(.headline)
+                                        Text(item.bundleID).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                        Text("v\(item.version) (\(item.build)) · \(Storage.sizeString(item.sizeBytes))").font(.caption2).foregroundStyle(.secondary)
+                                    }
                                 }
                             }
+                            Button { path.append(SignRoute(item: item)) } label: {
+                                Text("Sign").font(.subheadline.weight(.bold))
+                                    .padding(.horizontal, 14).padding(.vertical, 7)
+                                    .background(Capsule().fill(Color.accentColor))
+                                    .foregroundColor(.white)
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                     .onDelete { idx in idx.map { library.items[$0] }.forEach(library.remove) }
-                } header: { Text("Apps") }
+                } header: { Text("Apps (\(library.items.count))") }
 
                 if !library.signed.isEmpty {
                     Section("Signed") {
@@ -59,7 +95,10 @@ struct LibraryView: View {
                                     Text("\(s.certificateName) · \(s.signedAt.shortText)").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                                 }
                                 Spacer()
-                                Button { shareItem = s } label: { Image(systemName: "square.and.arrow.up") }.buttonStyle(.borderless)
+                                Menu {
+                                    Button { sheet = .share(s) } label: { Label("Share", systemImage: "square.and.arrow.up") }
+                                    Button { sheet = .export(s) } label: { Label("Save to Files", systemImage: "folder") }
+                                } label: { Image(systemName: "square.and.arrow.up") }
                             }
                         }
                         .onDelete { idx in idx.map { library.signed[$0] }.forEach(library.remove) }
@@ -68,47 +107,148 @@ struct LibraryView: View {
             }
             .navigationTitle("SignDeck")
             .navigationDestination(for: LibraryItem.self) { IPADetailView(item: $0) }
+            .navigationDestination(for: SignRoute.self) { SignLoaderView(item: $0.item) }
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
-                        Button { showImporter = true } label: { Label("Import from Files", systemImage: "folder") }
-                        Button { urlText = ""; showURLPrompt = true } label: { Label("Download from URL", systemImage: "link") }
+                        Button { pickIPA(signAfter: false) } label: { Label("Import from Files", systemImage: "folder") }
+                        Button { urlText = ""; sheet = .urlPrompt } label: { Label("Download from URL", systemImage: "link") }
                     } label: { Image(systemName: "plus.circle.fill") }
                 }
             }
             .overlay { if importing { ProgressView("Unpacking…").padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12)) } }
-            .fileImporter(isPresented: $showImporter, allowedContentTypes: [.ipa, .zip], allowsMultipleSelection: true) { result in
-                guard case .success(let urls) = result else { return }
-                importing = true
-                Task {
-                    for u in urls {
-                        do {
-                            let local = try Storage.copyPicked(u)
-                            try await library.importIPA(at: local, origin: "Files")
-                            try? FileManager.default.removeItem(at: local)
-                        } catch { library.lastError = error.localizedDescription }
+            .sheet(item: $sheet) { s in sheetContent(s) }
+            .alert("Something went wrong", isPresented: Binding(get: { alertText != nil || library.lastError != nil }, set: { if !$0 { alertText = nil; library.lastError = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: { Text(alertText ?? library.lastError ?? "") }
+        }
+    }
+
+    // MARK: - Sign section
+
+    private var signSection: some View {
+        Section {
+            Button { pickIPA(signAfter: true) } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "signature").font(.title2)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Sign an IPA").font(.headline)
+                        Text("Pick an .ipa from Files, change what you want, then sign it.").font(.caption).opacity(0.9)
                     }
-                    importing = false
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.footnote.weight(.bold))
+                }
+                .foregroundColor(.white)
+                .padding(.vertical, 6)
+            }
+            .listRowBackground(Color.accentColor)
+            if certs.records.isEmpty {
+                Button { router.tab = .certificates } label: {
+                    Label("Step 1: add your certificate (.p12 + .mobileprovision)", systemImage: "exclamationmark.triangle.fill").font(.footnote)
+                }
+                .foregroundColor(.orange)
+            }
+        }
+    }
+
+    private func icon(for item: LibraryItem) -> URL? {
+        guard let app = item.appURL, let info = try? InfoPlist(contentsOf: app.appendingPathComponent("Info.plist")) else { return nil }
+        return IPAInspector.bestIcon(appURL: app, info: info)
+    }
+
+    // MARK: - Picking
+
+    private func pickIPA(signAfter: Bool) {
+        signAfterImport = signAfter
+        sheet = .picker(PickRequest(kind: .ipa))
+    }
+
+    @ViewBuilder private func sheetContent(_ s: LibrarySheet) -> some View {
+        switch s {
+        case .picker:
+            DocumentPicker(allowsMultiple: true) { urls in
+                sheet = nil
+                importPicked(urls)
+            } onCancel: { sheet = nil }
+            .ignoresSafeArea()
+        case .urlPrompt:
+            NavigationStack {
+                Form {
+                    Section {
+                        TextField("https://example.com/app.ipa", text: $urlText)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                    } footer: { Text("Paste a direct HTTPS link to an .ipa file.") }
+                    Section {
+                        Button("Download") {
+                            let t = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if let u = URL(string: t.lowercased().hasPrefix("http") ? t : "https://" + t), u.host != nil {
+                                sheet = nil
+                                library.download(u, name: u.lastPathComponent)
+                            } else {
+                                alertText = "That doesn't look like a link."
+                            }
+                        }
+                        .disabled(urlText.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                }
+                .navigationTitle("Download IPA")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { sheet = nil } } }
+            }
+            .presentationDetents([.medium])
+        case .share(let item):
+            ShareSheet(items: [item.url])
+        case .export(let item):
+            ExportPicker(url: item.url) { sheet = nil }.ignoresSafeArea()
+        }
+    }
+
+    private func importPicked(_ urls: [URL]) {
+        let wantSign = signAfterImport
+        signAfterImport = false
+        importing = true
+        Task {
+            var imported: [LibraryItem] = []
+            var problems: [String] = []
+            for u in urls {
+                do {
+                    let local = try PickedFile.accept(u, as: .ipa)
+                    let item = try await library.importIPA(at: local, origin: "Files")
+                    imported.append(item)
+                    try? FileManager.default.removeItem(at: local.deletingLastPathComponent())
+                } catch {
+                    problems.append(error.localizedDescription)
                 }
             }
-            .alert("Download IPA", isPresented: $showURLPrompt) {
-                TextField("https://example.com/app.ipa", text: $urlText).textInputAutocapitalization(.never).keyboardType(.URL)
-                Button("Download") {
-                    let t = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if let u = URL(string: t.hasPrefix("http") ? t : "https://" + t) { library.download(u, name: u.lastPathComponent) }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: { Text("Paste a direct HTTPS link to an .ipa file.") }
-            .alert("Something went wrong", isPresented: Binding(get: { library.lastError != nil }, set: { if !$0 { library.lastError = nil } })) {
-                Button("OK", role: .cancel) {}
-            } message: { Text(library.lastError ?? "") }
-            .sheet(item: $shareItem) { s in ShareSheet(items: [s.url]) }
+            importing = false
+            if !problems.isEmpty { alertText = problems.joined(separator: "\n\n") }
+            if wantSign, imported.count == 1, let item = imported.first { path.append(SignRoute(item: item)) }
         }
     }
 }
 
 extension LibraryItem: Hashable {
     func hash(into h: inout Hasher) { h.combine(id) }
+}
+
+/// Loads the app summary, then shows the sign screen.
+struct SignLoaderView: View {
+    let item: LibraryItem
+    @State private var summary: AppBundleSummary?
+    @State private var error: String?
+
+    var body: some View {
+        Group {
+            if let s = summary { SignView(item: item, summary: s) }
+            else if let e = error { Text(e).foregroundStyle(.red).padding() }
+            else { ProgressView("Opening…") }
+        }
+        .task {
+            guard summary == nil else { return }
+            guard let app = item.appURL else { error = "The unpacked app is missing. Import it again."; return }
+            do { summary = try IPAInspector.inspect(appURL: app) } catch { self.error = error.localizedDescription }
+        }
+    }
 }
 
 struct IPADetailView: View {

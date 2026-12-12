@@ -5,18 +5,26 @@ final class SourcesStore: ObservableObject {
     @Published private(set) var urls: [String] = []
     @Published private(set) var sources: [String: AppSource] = [:]
     @Published private(set) var errors: [String: String] = [:]
-    @Published private(set) var refreshing = false
+    @Published private(set) var loading: Set<String> = []
+    @Published private(set) var lastRefresh: Date?
 
     private let urlsKey = "sources.urls"
-    private let seededKey = "sources.seeded.v1"
+    private let seededKey = "sources.seeded.v2"
+    /// Starter sources shipped in 1.0 that 1.1 replaces with larger, cleaner ones.
+    private let retiredStarters: Set<String> = [
+        "https://ish.app/altstore.json", "https://altstore.oatmealdome.me", "https://alt.crystall1ne.dev",
+    ]
 
     init() {
         let d = UserDefaults.standard
+        var list = d.stringArray(forKey: urlsKey) ?? []
         if !d.bool(forKey: seededKey) {
-            d.set(DefaultSources.urls, forKey: urlsKey)
+            list.removeAll { retiredStarters.contains($0) }
+            for u in DefaultSources.urls where !list.contains(u) { list.append(u) }
+            d.set(list, forKey: urlsKey)
             d.set(true, forKey: seededKey)
         }
-        urls = d.stringArray(forKey: urlsKey) ?? []
+        urls = list
         sources = Storage.load([String: AppSource].self, from: "sources-cache.json") ?? [:]
     }
 
@@ -29,6 +37,8 @@ final class SourcesStore: ObservableObject {
     struct SearchHit: Identifiable { var source: String; var app: SourceApp; var id: String { source + "|" + app.id } }
 
     var orderedSources: [Entry] { urls.map { Entry(url: $0, source: sources[$0]) } }
+    var totalApps: Int { urls.reduce(0) { $0 + (sources[$1]?.apps.count ?? 0) } }
+    var isLoading: Bool { !loading.isEmpty }
 
     func allApps(matching query: String) -> [SearchHit] {
         var out: [SearchHit] = []
@@ -44,7 +54,9 @@ final class SourcesStore: ObservableObject {
         guard let url = SourceURLNormalizer.normalize(text) else { throw AppError("That doesn't look like a link.") }
         let key = url.absoluteString
         guard !urls.contains(key) else { throw AppError("This source is already added.") }
-        let src = try await fetch(url)
+        loading.insert(key)
+        defer { loading.remove(key) }
+        let src = try await SourcesStore.fetch(url)
         urls.append(key)
         sources[key] = src
         errors[key] = nil
@@ -55,6 +67,7 @@ final class SourcesStore: ObservableObject {
         urls.removeAll { $0 == key }
         sources[key] = nil
         errors[key] = nil
+        loading.remove(key)
         persist()
     }
 
@@ -69,37 +82,58 @@ final class SourcesStore: ObservableObject {
         Task { await refreshAll() }
     }
 
+    /// Loads on tab appear: only what is missing or older than 15 minutes, unless forced.
+    func refreshIfNeeded() async {
+        let stale = lastRefresh.map { Date().timeIntervalSince($0) > 900 } ?? true
+        let missing = urls.contains { sources[$0] == nil }
+        if stale || missing { await refreshAll() }
+    }
+
+    /// Every source loads on its own, so the first ones show up as soon as they answer.
     func refreshAll() async {
-        guard !refreshing else { return }
-        refreshing = true
-        defer { refreshing = false }
-        let list = urls
+        let list = urls.filter { !loading.contains($0) }
+        guard !list.isEmpty else { return }
+        for k in list { loading.insert(k) }
         await withTaskGroup(of: (String, Result<AppSource, Error>).self) { group in
             for key in list {
-                guard let url = URL(string: key) else { continue }
-                group.addTask { [weak self] in
-                    guard let self = self else { return (key, .failure(AppError("Cancelled"))) }
-                    do { return (key, .success(try await self.fetch(url))) } catch { return (key, .failure(error)) }
+                guard let url = URL(string: key) else { loading.remove(key); continue }
+                group.addTask {
+                    do { return (key, .success(try await SourcesStore.fetch(url))) } catch { return (key, .failure(error)) }
                 }
             }
             for await (key, result) in group {
+                loading.remove(key)
+                guard urls.contains(key) else { continue }
                 switch result {
                 case .success(let s): sources[key] = s; errors[key] = nil
                 case .failure(let e): errors[key] = e.localizedDescription
                 }
             }
         }
+        lastRefresh = Date()
         persist()
     }
 
-    nonisolated func fetch(_ url: URL) async throws -> AppSource {
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
-        req.setValue("SignDeck/1.0", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession.shared.data(for: req)
+    nonisolated static func fetch(_ url: URL) async throws -> AppSource {
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
+        req.setValue("SignDeck/1.1 (iOS)", forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+        let data: Data
+        let response: URLResponse
+        do { (data, response) = try await URLSession.shared.data(for: req) }
+        catch let e as URLError {
+            switch e.code {
+            case .notConnectedToInternet: throw AppError("No internet connection.")
+            case .timedOut: throw AppError("The source took too long to answer.")
+            case .cannotFindHost, .dnsLookupFailed: throw AppError("Can't find that server. Check the link.")
+            default: throw AppError(e.localizedDescription)
+            }
+        }
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw AppError("The source answered \(http.statusCode).")
         }
         do {
+            // Parsing a large source (hundreds of apps) happens off the main thread.
             return try AppSource.parse(data, sourceURL: url)
         } catch {
             throw AppError("This link isn't an AltStore-format source.")
